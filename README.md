@@ -1,5 +1,7 @@
 # nxnative
 
+This historical review branch documents the [sampled compressed 3D placement prototype](docs/reference/sampled-sparse-3d-poc.md).
+
 Play your own Nintendo Switch and Switch 2 games natively on Apple silicon Macs, iPhone and iPad. One script packs your game into a Mac app or an unsigned IPA that you sideload.
 
 It is not an emulator: the game's own code runs directly on the Apple chip, with Switch graphics rebuilt on Metal. Nothing from any game is in this repository, and the project is not affiliated with Nintendo or any game publisher.

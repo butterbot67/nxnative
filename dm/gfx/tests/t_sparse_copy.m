@@ -160,6 +160,207 @@ static void buffer_alias(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cme
     CHECK(host_not(&physical, 0, 128, copied) == 0, "completion invalidates the physical destination after unmapping");
     mtl_tex_release(&physical); h_nvnTextureFinalize(&tx);
 }
+static uint64_t volume_block(id<MTLTexture> texture, unsigned z) {
+    id<MTLBuffer> buffer = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = q_cb();
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, z)
+        sourceSize:MTLSizeMake(4, 4, 1) toBuffer:buffer destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "volume readback completed");
+    return *(uint64_t *)buffer.contents;
+}
+
+static void volume_sample_holes(id<MTLTexture> texture, MTLSize tile, id<MTLTexture> dense) {
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void holes(texture3d<float> t [[texture(0)]], device float4 *out [[buffer(0)]],"
+        "constant uint2 &tile [[buffer(1)]], texture3d<float> dense [[texture(1)]]) {"
+        "  constexpr sampler point(coord::normalized, address::repeat, filter::nearest);"
+        "  constexpr sampler linear(coord::normalized, address::clamp_to_edge, filter::linear);"
+        "  float3 size(t.get_width(), t.get_height(), t.get_depth());"
+        "  out[0] = t.sample(point, float3(0.5, 0.5, 32.5) / size, level(0));"
+        "  out[1] = t.sample(linear, float3(tile.x, 0.5, 32.5) / size, level(0));"
+        "  out[2] = t.sample(linear, float3(0.5, tile.y, 32.5) / size, level(0));"
+        "  out[3] = t.sample(linear, float3(0.5, 0.5, 32) / size, level(0));"
+        "  out[4] = t.sample(linear, (size + float3(2)) / size, level(0));"
+        "  float3 coords[] = {float3(0.5), float3(tile.x, 0.5, 0.5), float3(0.5, tile.y, 0.5),"
+        "                    float3(0.5, 0.5, 1), size - 0.5, size + 0.25, float3(0.5, 0.5, 32.5)};"
+        "  for (uint i = 0; i < 7; ++i) {"
+        "     float3 p = coords[i] / size;"
+        "     bool nearest = i == 0 || i == 4 || i == 6;"
+        "     out[5+i] = nearest ? t.sample(point, p, level(0)) : t.sample(linear, p, level(0));"
+        "     out[12+i] = nearest ? dense.sample(point, p, level(0)) : dense.sample(linear, p, level(0));"
+        "  }"
+        "}";
+    NSError *error;
+    id<MTLLibrary> library = [g_dev newLibraryWithSource:source options:nil error:&error];
+    id<MTLFunction> function = [library newFunctionWithName:@"holes"];
+    id<MTLComputePipelineState> pipeline = function ? [g_dev newComputePipelineStateWithFunction:function error:&error] : nil;
+    CHECK(pipeline != nil, "sparse sampling test pipeline");
+    if (!pipeline) return;
+    id<MTLTexture> view = [texture newTextureViewWithPixelFormat:texture.pixelFormat textureType:MTLTextureType3D
+                                                        levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)];
+    CHECK(view != nil, "native volume supports a sampled texture view");
+    id<MTLBuffer> result = [g_dev newBufferWithLength:19 * 4 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = q_cb();
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    uint32_t dims[] = {(uint32_t)tile.width, (uint32_t)tile.height};
+    [e setComputePipelineState:pipeline];
+    [e setTexture:view ?: texture atIndex:0];
+    [e setTexture:dense ?: texture atIndex:1];
+    [e setBuffer:result offset:0 atIndex:0];
+    [e setBytes:dims length:sizeof dims atIndex:1];
+    [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [e endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    CHECK(cb.status == MTLCommandBufferStatusCompleted, "sampling native volume completed");
+    const float *values = result.contents;
+    if (!dense) {
+        for (unsigned i = 0; i < 5; i++)
+            CHECK(values[i*4] == 0 && values[i*4+1] == 0 && values[i*4+2] == 0 && values[i*4+3] == 1,
+                  "empty volume sample matches the decoded dense zero block");
+    } else {
+        for (unsigned i = 0; i < 7; i++)
+            CHECK(!memcmp(values + (5+i)*4, values + (12+i)*4, 4 * sizeof(float)),
+                  "point, boundary or edge sample matches the dense reference");
+    }
+}
+
+static void volume_edge_reference(const tex_t *t, NvSparseVolume *v, id<MTLTexture> backing,
+                                  pool_t *virt, pool_t *phys, uint8_t *pmem, uint64_t vo) {
+    const uint64_t page = 0x4000, po = 0x1b0000;
+    size_t bpb = t->d.format == NVN_FORMAT_RGBA_DXT1 ? 8 : 16;
+    MTLOrigin edge = MTLOriginMake(t->d.width - 4, t->d.height - 4, t->d.depth - 1);
+    size_t offset = nvn_bl_offset((uint32_t)(edge.x / 4 * bpb), (uint32_t)(edge.y / 4),
+                                  (uint32_t)edge.z, v->columns * 64, v->rows, v->th, v->td, nvn_gob_order(&t->d));
+    memset(pmem + po, 0, page);
+    uint8_t expected[16] = {0, 0xf8};
+    memcpy(pmem + po + offset % page, expected, bpb);
+    CHECK(map(virt, phys, vo + (offset & ~(page - 1)), po, page), "right/bottom/back guest edge mapped");
+    next_sub();
+    CHECK(tex_mtl(t) == backing, "edge mapping preserves sparse texture identity");
+    uint64_t stamp;
+    id<MTLTexture> dense = pkg_upload(t, &stamp, nil, 0, nil, NULL, 0, NULL);
+    next_sub();
+    CHECK(dense && !dense.isSparse && dense.width == backing.width && dense.depth == backing.depth,
+          "full-size dense reference reconstructed from guest storage");
+    if (dense) {
+        id<MTLBuffer> out = [g_dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = q_cb();
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        [e copyFromTexture:backing sourceSlice:0 sourceLevel:0 sourceOrigin:edge sourceSize:MTLSizeMake(4,4,1)
+                   toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256];
+        [e copyFromTexture:dense sourceSlice:0 sourceLevel:0 sourceOrigin:edge sourceSize:MTLSizeMake(4,4,1)
+                   toBuffer:out destinationOffset:256 destinationBytesPerRow:256 destinationBytesPerImage:256];
+        [e endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        CHECK(cb.status == MTLCommandBufferStatusCompleted, "edge readback completed");
+        CHECK(!memcmp(out.contents, expected, bpb) && !memcmp(out.contents, (uint8_t *)out.contents + 256, bpb),
+              "all compressed bytes of the final edge block match guest and dense data");
+        volume_sample_holes(backing, v->tile, dense);
+        defer_obj_release(dense);
+    }
+    CHECK(map(virt, NULL, vo + (offset & ~(page - 1)), 0, page), "clear edge fixture mapping");
+    next_sub();
+}
+
+static void native_volume(pool_t *virt, pool_t *phys, uint8_t *pmem, NVNformat format, uint64_t vo, MTLSize dims, BOOL compare) {
+    const uint64_t po = 0x1a0000, page = 0x4000, first = 0xf123456789abcdef;
+    *(uint64_t *)(pmem + po) = first;
+    NVNtextureBuilder builder;
+    NVNtexture texture;
+    h_nvnTextureBuilderSetDefaults(&builder);
+    h_nvnTextureBuilderSetTarget(&builder, NVN_TEXTURE_TARGET_3D);
+    h_nvnTextureBuilderSetSize3D(&builder, (int)dims.width, (int)dims.height, (int)dims.depth);
+    h_nvnTextureBuilderSetFormat(&builder, format);
+    h_nvnTextureBuilderSetFlags(&builder, NVN_TEXTURE_FLAGS_SPARSE);
+    h_nvnTextureBuilderSetStorage(&builder, (NVNmemoryPool *)virt, vo);
+    CHECK(h_nvnTextureInitialize(&texture, &builder), "exact sparse compressed descriptor initialized");
+    const tex_t *t = (const tex_t *)&texture;
+    if (compare) {
+        tex_t unsupported = *t;
+        id<MTLTexture> made = nil;
+        unsupported.d.levels = 2;
+        CHECK(!volume_sparse_make(&unsupported, &made) && !made, "multiple mips stay on dense path");
+        unsupported = *t;
+        unsupported.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
+        CHECK(!volume_sparse_make(&unsupported, &made) && !made, "image-write descriptor stays on dense path");
+    }
+    CHECK(map(virt, phys, vo, po, page), "native initial mapping");
+    mtl_reg_tex(814, t, NULL);
+    id<MTLTexture> backing = tex_mtl(t);
+    NvSparseVolume *v = objc_getAssociatedObject(backing, &volume_sparse_key);
+    CHECK(v != nil, "exact descriptor uses native placement backing");
+    if (v) {
+        next_sub();
+        CHECK(volume_block(backing, 0) == first, "native mapped block matches guest bytes");
+        volume_sample_holes(backing, v->tile, nil);
+        if (compare) volume_edge_reference(t, v, backing, virt, phys, pmem, vo);
+        NSUInteger z = 128;
+        uint64_t offset = volume_gob(v, 0, 0, z);
+        uint64_t base = offset & ~(page - 1);
+        CHECK(offset % page == 0, "late test mapping starts on an aligned guest page");
+        if (format == NVN_FORMAT_RGBA_DXT1)
+            CHECK(volume_block(backing, (unsigned)z) == 0, "immutable default is a compressed zero block");
+        id<MTLBuffer> prior = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+        res_add(prior);
+        id<MTL4ComputeCommandEncoder> read = [g_cb computeCommandEncoder];
+        [read barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+        enc_b_copy_texture_buffer(read, backing, 0, 0, MTLOriginMake(0, 0, 0),
+            MTLSizeMake(4, 4, 1), prior, 0, 256, 256);
+        m4_end(read);
+        mtl_sub_commit();
+        CHECK(map(virt, NULL, vo, 0, page), "native unmap original region");
+        CHECK(map(virt, phys, vo + base, po, page), "native maps same guest page at a new Z tile");
+        mtl_sub_begin();
+        CHECK(tex_mtl(t) == backing, "native remap preserves Metal texture identity");
+        next_sub();
+        CHECK(*(uint64_t *)prior.contents == first, "previous native GPU reader finishes before remap");
+        CHECK(volume_block(backing, (unsigned)z) == first, "late tile is uploaded");
+        const uint64_t edited = 0x1234fccd99887766;
+        *(uint64_t *)(pmem + po) = edited;
+        next_sub();
+        CHECK(tex_mtl(t) == backing, "CPU write preserves native texture identity");
+        next_sub();
+        CHECK(volume_block(backing, (unsigned)z) == edited, "dirty physical page refreshes an already occupied tile");
+
+        if (format == NVN_FORMAT_RGBA_DXT1)
+            CHECK(volume_block(backing, 0) == 0, "old tile reverts to immutable default");
+        CHECK(g_volume_stage[0].length <= (8 << 20) && g_volume_stage[1].length <= (8 << 20)
+              && g_volume_stage[2].length <= (8 << 20), "native upload staging slots are bounded");
+        defer_obj_release(prior);
+        CHECK(map(virt, NULL, vo + base, 0, page), "clear late test mapping");
+    }
+    mtl_reg_tex(814, NULL, NULL);
+    h_nvnTextureFinalize(&texture);
+}
+
+static void native_heap_retirement(void) {
+    const size_t requested = 2 * SP_HEAP_TILES + 1;
+    uint32_t *slots = calloc(requested, sizeof *slots);
+    if (!slots) abort();
+    pthread_mutex_lock(&g_sp_mu);
+    size_t allocated = 0;
+    while (allocated < requested && sp_slot(&slots[allocated])) allocated++;
+    for (size_t i = 0; i < allocated; i++) sp_release(slots[i]);
+    pthread_mutex_unlock(&g_sp_mu);
+    free(slots);
+    CHECK(allocated == requested, "test reserves slots across several sparse heap slabs");
+    volume_trim_heaps();
+    CHECK([g_sp_heaps indexOfObjectIdenticalTo:NSNull.null] == NSNotFound,
+          "slab with retiring slots stays committed before its fence");
+    next_sub();
+    mtl_drain();
+    volume_trim_heaps();
+    CHECK([g_sp_heaps indexOfObjectIdenticalTo:NSNull.null] != NSNotFound,
+          "completed excess empty placement slab is returned");
+    CHECK(g_sp_heaps[g_volume_default_slot / SP_HEAP_TILES] != NSNull.null,
+          "default tile prevents release of its placement slab");
+}
+
 void crash_install(void);
 int main(void) { @autoreleasepool {
     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
@@ -187,6 +388,19 @@ int main(void) { @autoreleasepool {
     gather_only(0, &virt, &gphys, gmem, 0x400000, 0x10000);
     g_nvn_deswz_gpu = gpu;
     buffer_alias(&virt, &phys, pmem, cmem);
+    if (volume_sparse_enabled()) {
+        native_volume(&virt, &phys, pmem, NVN_FORMAT_RGBA_DXT1, 0x100000000, MTLSizeMake(1664,448,1344), NO);
+        native_volume(&virt, &phys, pmem, NVN_FORMAT_BPTC_UFLOAT, 0x140000000, MTLSizeMake(1664,448,1344), NO);
+        if (getenv("DM_TEST_GENERAL_SPARSE_3D")) {
+            setenv("DM_NVN_SPARSE_3D_GENERAL", "1", 1);
+            MTLSize families[] = {MTLSizeMake(768,768,736), MTLSizeMake(1408,256,1008)};
+            for (unsigned i = 0; i < 2; i++) {
+                native_volume(&virt, &phys, pmem, NVN_FORMAT_RGBA_DXT1, 0x190000000, families[i], YES);
+                native_volume(&virt, &phys, pmem, NVN_FORMAT_BPTC_UFLOAT, 0x190000000, families[i], YES);
+            }
+        }
+        native_heap_retirement();
+    }
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gphys);
     mtl_sub_commit(); mtl_drain(); free(pmem); free(cmem); free(gmem);

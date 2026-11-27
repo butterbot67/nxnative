@@ -3764,12 +3764,16 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
 // Count: across the 4 screens character select / camp / wilderness / combat, 17473 textures needed a different-format view 0 times, so this is a fallback and does not rely on predicting which textures need it
 // The same upgrade adds render-target usage for a whole-level clear (clear_tex) of a texture made without it: Monster Hunter Rise clears a 32x80 packaged one
 static void tex_zero_fill(id<MTLTexture> mt);
+static char volume_sparse_key;
 static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextureUsage add, MTLPixelFormat view_pf) {
     id holder = tex_get(t->serial);
     // The serial holds an sRGB / linear view (tex_mtl_) of the asked texture, or the asked texture is that view: the parent is upgraded and the view made again on it, so the pair keeps sharing its bytes
     id<MTLTexture> view = ![holder isKindOfClass:[NvPkg class]] && obj_is_tex(holder) && ((id<MTLTexture>)holder).parentTexture
         && (holder == asked || ((id<MTLTexture>)holder).parentTexture == asked) ? holder : nil;
     id<MTLTexture> base = view ? view.parentTexture : asked;
+    if ((add & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))
+        && objc_getAssociatedObject(base, &volume_sparse_key))
+        MDIE("experimental sparse 3D texture serial %llu requested GPU write usage", (unsigned long long)t->serial);
     if (base.isSparse) { RED_ONCE(149, "a placement sparse texture needs usage %#lx it was not made with (ser=%llu format %#x): kept as it is, not remade whole", (unsigned long)add, (unsigned long long)t->serial, t->d.format); return base; }
     MTLTextureDescriptor *d = [MTLTextureDescriptor new];
     d.textureType = base.textureType; d.pixelFormat = base.pixelFormat; d.width = base.width; d.height = base.height; d.depth = base.depth;   // Keep the original format, only add the format-view usage
@@ -3826,7 +3830,7 @@ static id<MTLTexture> tex_upgrade_pfv(const tex_t *t, id<MTLTexture> base, MTLPi
 // (MacNativeGames a166602, missing letters in Tears of the Kingdom's glyph cache). The same order holds wherever a stamp is taken with a protect.
 // Batching: uploads within one replay submission share one upload command buffer (compute encoder deswizzle + a unified blit), flushed before the replay command buffer is committed;
 // the same queue executes in commit order ⇒ uploads are always finished before the first sample. Uploads outside a submission are flushed on the spot. The staging area is cut from 32 MB private blocks, held by the command buffer until completion.
-static _Atomic uint64_t g_upload_ns;   // Cumulative time of deswizzle + upload encoding on the submit thread (timing instrumentation)
+static _Atomic uint64_t g_upload_ns;   // CPU wall time spent preparing texture uploads, including waits
 static _Atomic uint64_t g_upload_gpu_ns;
 static id<MTL4CommandBuffer> g_up_cb;
 static id<MTL4ComputeCommandEncoder> g_up_ce;
@@ -3976,6 +3980,11 @@ static NSHashTable *g_up_lost; static os_unfair_lock g_up_lost_lk = OS_UNFAIR_LO
 static int up_lost_take(id tex) {   // This texture's upload was dropped: take it out of the record and return 1
     if (!tex) return 0; os_unfair_lock_lock(&g_up_lost_lk); int hit = [g_up_lost containsObject:tex]; if (hit) { [g_up_lost removeObject:tex]; atomic_store(&g_up_lost_n, (int)g_up_lost.allObjects.count); atomic_fetch_add(&g_up_lost_redo, 1); } os_unfair_lock_unlock(&g_up_lost_lk); return hit;
 }
+typedef struct {
+    uint64_t serial, frame, heap_ns, residency_ns, record_ns, publish_ns, slot_wait_ns;
+} volume_upload_trace;
+static _Thread_local volume_upload_trace *t_volume_upload;
+
 static void up_diag(void);
 static void up_flush(void) {
     up_owner_check("up_flush");
@@ -4010,6 +4019,8 @@ static void up_flush(void) {
     static int lost_at = -2; static uint64_t batch_n; if (lost_at == -2) { const char *e = getenv("DM_TEST_UP_LOST"); lost_at = e ? atoi(e) : -1; } int fake_lost = dsts.count && lost_at > 0 && (int)++batch_n == lost_at;
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     atomic_fetch_add(&g_up_pending, 1);
+    uint64_t serial = t_volume_upload ? t_volume_upload->serial : 0;
+    uint64_t frame = serial ? t_volume_upload->frame : 0, recorded = serial ? bp_now() : 0;
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
         if (f.error) { MLOG("[RED] upload command buffer execution error: %s", f.error.description.UTF8String); res_top_once(f.error); gpu_lost_check(f.error, "upload"); }
         if (f.error || fake_lost) {
@@ -4020,6 +4031,8 @@ static void up_flush(void) {
         }
         double d = f.GPUEndTime - f.GPUStartTime;
         if (d > 0) atomic_fetch_add(&g_upload_gpu_ns, (uint64_t)(d * 1e9));
+        if (serial) MLOG("sparse 3D feedback frame=%llu ser=%llu record_to_feedback_ms=%.3f gpu_ms=%.3f",
+                         (unsigned long long)frame, (unsigned long long)serial, (bp_now() - recorded) / 1e6, MAX(d, 0) * 1e3);
         @autoreleasepool { [views removeAllObjects]; }   // upload-only integer views share their targets' residency
         if (staging.count) {
             // Keep the slot busy through retirement to bound staging memory during a burst.
@@ -4035,12 +4048,17 @@ static void up_flush(void) {
             up_complete(slot);
         }
     }];
+    uint64_t trace_start = t_volume_upload ? bp_now() : 0;
     res_commit();
+    if (t_volume_upload) { uint64_t now = bp_now(); t_volume_upload->residency_ns += now - trace_start; trace_start = now; }
     cb_end(cb, nil);
-    rec_commit_upload(cb, o);
+    rec_commit_upload(cb, o, serial, frame);
+    if (t_volume_upload) t_volume_upload->record_ns += bp_now() - trace_start;
     // Outside a submission nothing else hands the encode thread its current block until the next submission, so a batch flushed on the spot stayed a record and every wait for it
     // (nvnQueueFinish on any thread, up_begin on another) waited for that submission: hand it over now (from PR #141, which found the nvnQueueFinish half)
+    trace_start = t_volume_upload ? bp_now() : 0;
     if (!g_cb) rec_publish();
+    if (t_volume_upload) t_volume_upload->publish_ns += bp_now() - trace_start;
     if (up_reuse()) g_up_slot_want[slot] = MAX(g_up_slot_want[slot], g_up_batch_bytes);
     if (g_up_batch_bytes && up_idle_period()) {
         up_idle_slot *age = &g_up_idle_slot[slot];
@@ -4062,8 +4080,11 @@ static void up_begin(void) {
     // The slot's last batch may still be only a commit record in the encode thread's current block (rec_commit_upload), which is handed over when it fills or the submission drains:
     // waiting without handing it over waited for a batch never committed. Little Nightmares II's first render passes zero-filled enough new targets to come round to a slot within one
     // block, and its RHI thread waited for good inside nvnQueueSubmitCommands (q_cb drains before it waits for the same reason)
+    uint64_t start = t_volume_upload ? bp_now() : 0;
     if (atomic_load(&g_up_alloc_busy[slot])) rec_publish();
+    if (t_volume_upload) { t_volume_upload->publish_ns += bp_now() - start; start = bp_now(); }
     up_wait_zero(&g_up_alloc_busy[slot], WS_UPALLOC);
+    if (t_volume_upload) t_volume_upload->slot_wait_ns += bp_now() - start;
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
     g_up_batch_bytes = g_up_src_bytes = 0; g_up_over_used = 0;
     [g_up_alloc4[slot] reset];
@@ -4603,12 +4624,12 @@ int nvn_sparse_tile_state(const void *pool, uint64_t a, uint64_t n, uint64_t gen
 const uint8_t *nvn_sparse_tile_phys(const void *pool, uint64_t a);
 uint64_t nvn_sparse_log_seq(const void *pool); int nvn_sparse_log_read(const void *pool, uint64_t *seq, uint64_t (*out)[2], int max); void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n);
 static pthread_mutex_t g_sp_mu = PTHREAD_MUTEX_INITIALIZER;
-static NSMutableArray *g_sp_heaps;     // id<MTLHeap>, SP_HEAP_TILES tiles each; a slot is heap × SP_HEAP_TILES + tile
+static NSMutableArray *g_sp_heaps;     // id<MTLHeap> or NSNull for a reclaimed slab, SP_HEAP_TILES tiles each; a slot is heap × SP_HEAP_TILES + tile
 static uint32_t *g_sp_free; static size_t g_sp_nfree, g_sp_freecap;
 static struct sp_late { uint32_t slot; uint64_t fence; } *g_sp_late; static size_t g_sp_nlate, g_sp_latecap;   // unmapped tiles, free once the GPU is past the fence
 static uint64_t g_sp_live, g_sp_peak;
 typedef struct sp_tl { uintptr_t p; uint64_t stamp; uint32_t rc; int fmt; uint8_t drawn; } sp_tl; static sp_tl *sp_tl_of(uint32_t slot);   // shared tiles, below
-static int sp_slot(uint32_t *out) {   // caller holds g_sp_mu
+static void sp_reap(void) {   // caller holds g_sp_mu
     uint64_t done = atomic_load(&g_done); size_t k = 0;
     for (size_t i = 0; i < g_sp_nlate; i++) {
         if (g_sp_late[i].fence > done) { g_sp_late[k++] = g_sp_late[i]; continue; }
@@ -4616,13 +4637,22 @@ static int sp_slot(uint32_t *out) {   // caller holds g_sp_mu
         g_sp_free[g_sp_nfree++] = g_sp_late[i].slot;
     }
     g_sp_nlate = k;
+}
+static int sp_slot(uint32_t *out) {   // caller holds g_sp_mu
+    sp_reap();
     if (!g_sp_nfree) {
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = (NSUInteger)SP_HEAP_TILES * SP_TILE; hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+        uint64_t start = t_volume_upload ? bp_now() : 0;
         id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
+        if (t_volume_upload) t_volume_upload->heap_ns += bp_now() - start;
         if (!h) { RED_ONCE(144, "cannot make a 256 MB placement heap for sparse tiles (%llu tiles mapped)", (unsigned long long)g_sp_live); return 0; }
         if (!g_sp_heaps) g_sp_heaps = [NSMutableArray array];
-        uint32_t base = (uint32_t)g_sp_heaps.count * SP_HEAP_TILES; [g_sp_heaps addObject:h]; res_add(h);
+        NSUInteger index = [g_sp_heaps indexOfObjectIdenticalTo:NSNull.null];
+        if (index == NSNotFound) { index = g_sp_heaps.count; [g_sp_heaps addObject:h]; }
+        else g_sp_heaps[index] = h;
+        uint32_t base = (uint32_t)index * SP_HEAP_TILES;
+        res_add(h);
         if (g_sp_freecap < g_sp_nfree + SP_HEAP_TILES) { g_sp_freecap = g_sp_nfree + SP_HEAP_TILES; g_sp_free = realloc_or_die(g_sp_free, g_sp_freecap * sizeof *g_sp_free, "the sparse tile list"); }
         for (uint32_t i = SP_HEAP_TILES; i-- > 0;) g_sp_free[g_sp_nfree++] = base + i;   // taken from the front of the heap first
         MLOG("sparse tiles: placement heap %lu (256 MB), %llu tiles mapped", (unsigned long)g_sp_heaps.count, (unsigned long long)g_sp_live);
@@ -4865,7 +4895,7 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
     for (uint32_t k = 0; k <= c.nheaps; k++) {   // the unmaps first: a tile moving to another shared slot is unmapped, then mapped again
         uint32_t h = k ? k - 1 : c.nheaps;
         if (!c.ops[h].n) continue;
-        id<MTLHeap> heap = c.ops[h].heap; MTL4UpdateSparseTextureMappingOperation *op = c.ops[h].op; size_t n = c.ops[h].n;
+        id<MTLHeap> heap = c.ops[h].heap; c.ops[h].heap = nil; MTL4UpdateSparseTextureMappingOperation *op = c.ops[h].op; size_t n = c.ops[h].n;
         rec_queue_block(^{ [g_q4 updateTextureMappings:stex heap:heap operations:op count:n]; free(op); });
     }
     free(c.ops);
@@ -5847,6 +5877,14 @@ static id<MTLTexture> tex_buffer(const tex_t *t) {
     if (!mt) RED_ONCE(39, "cannot create buffer texture: %u elements format %#x", t->d.width, t->d.format);
     return mt;
 }
+// The historical memory census is omitted. Keep its hooks inert so the
+// validated sparse implementation can be included byte-for-byte.
+static int nvn_mem_audit_on(void) { return 0; }
+static void audit_backing(id<MTLTexture> texture, uint64_t serial, NSString *role) {}
+int nvn_sparse_page_snapshot(const void *pool, uint64_t a, size_t count, uint64_t since, uint64_t since_gen,
+                             uintptr_t *physical, uint8_t *written, uint64_t *generation);
+#include "nvn_sparse_volume.inc"
+
 static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __strong *owned) {
     tex_t *t = (tex_t *)ct;
     if (!t || !t->serial) return NULL;
@@ -5904,6 +5942,25 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, id<MTLTexture> __
             if (pk) return tex_mtl_result(pk->ps ? pk->tex : pk->view ? pk->view : pk->tex, owned);
             RED_ONCE(168, "texture ser=%llu taken from its storage resolved first off the submit thread: no host texture until the submit thread uploads it", (unsigned long long)t->serial);
             return NULL;
+        }
+        NvSparseVolume *volume = pk ? objc_getAssociatedObject(pk->tex, &volume_sparse_key) : nil;
+        if (volume) {
+            if (!atomic_load(&g_sub_open) || volume->submission != g_sub_serial) {
+                if (!volume_sparse_sync(volume, t, pk->tex)) MDIE("sparse 3D refresh failed for serial %llu", (unsigned long long)t->serial);
+                volume->submission = g_sub_serial;
+            }
+            return tex_mtl_result(pk->tex, owned);
+        }
+        if (!pk && !have && volume_sparse_enabled()) {
+            id<MTLTexture> mt = nil;
+            volume = volume_sparse_make(t, &mt);
+            if (volume) {
+                if (!volume_sparse_sync(volume, t, mt)) MDIE("sparse 3D initialization failed for serial %llu", (unsigned long long)t->serial);
+                volume->submission = g_sub_serial;
+                pk = [NvPkg new]; pk->tex = mt; pk->sparse = 1;
+                tex_put(t->serial, pk);
+                return tex_mtl_result(mt, owned);
+            }
         }
         if (pk && pk->ps) { sparse_look(pk->ps, t); return tex_mtl_result(pk->tex, owned); }   // a placement sparse texture: its tiles follow the game's mappings
         if (!pk) { id<MTLTexture> made = nil; NvSparse *ps = sparse_make(t, 0, &made);
@@ -8003,8 +8060,48 @@ static inline uint64_t treg_ep(void) { if (g_ser_gen != g_ser_synced) ser_sync()
 // down the slow path and built every texture pool table whole, and a mapping change with no serial change in between was not seen at all (PR #1721, NicholasDominici)
 static int *g_treg_sp; static size_t g_ntreg_sp, g_treg_sp_cap;   // the IDs registered with a texture of a sparse pool (treg_t.sp; one that no longer holds one leaves at the next note), under g_rmu
 static uint64_t g_sp_noted;   // the mapping generation noted so far (the submit thread)
+static void sparse_volume_refresh(uint64_t serial) {
+    // Refresh registered sampled volumes before opening the main command buffer.
+    // Upload batches follow earlier draws on the same queue.
+    if (g_cb || !on_sub_thread()) return;
+    tex_t t = {0};
+    os_unfair_lock_lock(&g_rmu);
+    for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k; k = g_treg[k - 1].next) {
+        const treg_t *r = &g_treg[k - 1];
+        if (!r->ok || r->gone || r->retired || r->t.d.target != NVN_TEXTURE_TARGET_3D
+            || r->t.d.levels != 1 || r->t.L.size < (64ull << 20) || !fmt_compressed(r->t.d.format)) continue;
+        t = r->t;
+        break;
+    }
+    os_unfair_lock_unlock(&g_rmu);
+    if (!t.pool || t.pool->magic != MAGIC('P', 'O', 'O', 'L') || !nvn_sparse_pool(t.pool)) return;
+    id found = tex_get(serial);
+    if (![found isKindOfClass:[NvPkg class]]) return;
+    NvPkg *pk = found;
+    id<MTLTexture> mt = pk->tex;
+    NvSparseVolume *volume = objc_getAssociatedObject(mt, &volume_sparse_key);
+    if (volume) {
+        if (!volume_sparse_sync(volume, &t, mt)) MDIE("sparse 3D refresh failed for serial %llu", (unsigned long long)t.serial);
+        volume->submission = g_sub_serial;
+        return;
+    }
+}
 static void treg_sparse_notes(void) {
-    if (nvn_sparse_gen() == g_sp_noted) return;
+    int native = volume_sparse_enabled();
+    int native_dirty = 0;
+    if (native) {
+        static uint64_t seen_writes, seen_shadow, seen_lost, next_heap_trim;
+        uint64_t now = bp_now();
+        if (now >= next_heap_trim) {
+            next_heap_trim = now + 2000000000ull;
+            volume_trim_heaps();
+        }
+        uint64_t writes = nvn_dirty_sparse_writes(), shadow = nvn_sparse_shadow_writes();
+        uint64_t lost = atomic_load(&g_up_lost_gen);
+        native_dirty = seen_writes != writes || seen_shadow != shadow || seen_lost != lost;
+        seen_writes = writes; seen_shadow = shadow; seen_lost = lost;
+    }
+    if (nvn_sparse_gen() == g_sp_noted && !native_dirty) return;
     enum { NOTES = 4096 }; static uint64_t (*r)[2], *ser; static size_t ser_cap;
     if (!r) r = realloc_or_die(NULL, NOTES * sizeof *r, "the sparse mapping notes");
     int n = nvn_sparse_notes(&g_sp_noted, r, NOTES), m = 0;   // n < 0: too many to look at, every sparse texture is noted
@@ -8013,7 +8110,7 @@ static void treg_sparse_notes(void) {
         for (int k = 1; k < n; k++) { if (r[k][0] <= r[m][1]) { if (r[k][1] > r[m][1]) r[m][1] = r[k][1]; } else { m++; r[m][0] = r[k][0]; r[m][1] = r[k][1]; } }
         m++;
     }
-    if (!n) return;
+    if (!n && !native_dirty) return;
     size_t ns = 0, w = 0;
     os_unfair_lock_lock(&g_rmu);
     for (size_t i = 0; i < g_ntreg_sp; i++) {
@@ -8024,8 +8121,8 @@ static void treg_sparse_notes(void) {
         uint64_t lo = (uint64_t)(uintptr_t)rp->t.mem, hi = lo + rp->t.L.size;
         int hit = n < 0;
         if (!hit) { int a = 0, b = m; while (a < b) { int c = (a + b) / 2; if (r[c][1] <= lo) a = c + 1; else b = c; } hit = a < m && r[a][0] < hi; }
-        if (!hit) continue;
-        if (rp->stand_no == STAND_WAIT) rp->stand_no = 0;   // a stand-in refused for an unmapped page: looked at again (stand_make_)
+        if (!hit && !native_dirty) continue;
+        if (hit && rp->stand_no == STAND_WAIT) rp->stand_no = 0;   // a stand-in refused for an unmapped page: looked at again (stand_make_)
         if (!rp->t.serial) continue;
         if (ns == ser_cap) { ser_cap = ser_cap ? ser_cap * 2 : 64; ser = realloc_or_die(ser, ser_cap * sizeof *ser, "the sparse mapping notes"); }
         ser[ns++] = rp->t.serial;
@@ -8033,7 +8130,10 @@ static void treg_sparse_notes(void) {
     g_ntreg_sp = w;
     os_unfair_lock_unlock(&g_rmu);
     if (ns > 1) qsort(ser, ns, sizeof *ser, sp_cmp);
-    for (size_t i = 0; i < ns; i++) if (!i || ser[i] != ser[i - 1]) own_note(ser[i]);
+    for (size_t i = 0; i < ns; i++) if (!i || ser[i] != ser[i - 1]) {
+        if (native) sparse_volume_refresh(ser[i]);
+        if (n) own_note(ser[i]);
+    }
 }
 static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_cap;
 // Lock-free copy of texture ID → serial (the replay hot path only needs the serial): texture IDs are 20 bits, fixed 1M entries (BSS, only touched pages are used),
@@ -18561,7 +18661,11 @@ static size_t mtl_pf_block_bytes(MTLPixelFormat pf) {   // bytes per texel, or p
     return mtl_pf_bytes(pf);
 }
 static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
-    id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+    volume_require_read_only(c->tex);
+    t_volume_write = c->tex->serial;
+    id<MTLTexture> t = tex_mtl_all(c->tex);
+    t_volume_write = 0;
+    sparse_gpu_wrote(c->tex); tu_wrote(t);
     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
     tex_t pair; int paired = bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
@@ -19014,8 +19118,12 @@ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
     unsigned sz0 = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, dz0 = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
     if (!tex_level_ok(s, sl, "texture copy source")) return nil;
+    volume_require_read_only(c->dst);
     if (bc_alias_copy(c, s, sl, sz0, dl, dz0)) return nil;   // the destination aliases a compressed texture: the bytes go there, and the alias's own texture is not made (see bc_alias_copy)
-    id<MTLTexture> d = tex_mtl_all(c->dst); sparse_gpu_wrote(c->dst); tu_wrote(d);
+    t_volume_write = c->dst->serial;
+    id<MTLTexture> d = tex_mtl_all(c->dst);
+    t_volume_write = 0;
+    sparse_gpu_wrote(c->dst); tu_wrote(d);
     if (!d || !tex_level_ok(d, dl, "texture copy destination")) return nil;
     { tex_t pair; bcp_before(c->dst, d, &pair); }   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after (copy_t2t)
     int fam_full_d = (c->flags & DM_COPY_RESOLVE)
@@ -19388,7 +19496,11 @@ static unsigned mtl_pf_chmask(MTLPixelFormat pf) {
 // View with changed format: clear on that view. Partial colour regions / channel masks use a triangle and preserve everything else.
 static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_clear_tex *c);
 static void clear_tex(const p_clear_tex *c) {
-    id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+    volume_require_read_only(c->tex);
+    t_volume_write = c->tex->serial;
+    id<MTLTexture> t = tex_mtl_all(c->tex);
+    t_volume_write = 0;
+    sparse_gpu_wrote(c->tex); tu_wrote(t);
     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
     PD("X ser=%llu view format %#x region %d,%d,%d %dx%dx%d mask %#x %s %g,%g,%g,%g", c->tex ? c->tex->serial : 0ull, c->has_view && c->view.set_format ? c->view.format : -1, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, c->mask,
        c->is_uint ? "ui" : "f", c->is_uint ? (double)c->c.u[0] : c->c.f[0], c->is_uint ? (double)c->c.u[1] : c->c.f[1], c->is_uint ? (double)c->c.u[2] : c->c.f[2], c->is_uint ? (double)c->c.u[3] : c->c.f[3]);

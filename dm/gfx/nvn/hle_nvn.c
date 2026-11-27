@@ -3519,9 +3519,12 @@ static void vrun_set(struct vpool *v, uint64_t lo, uint64_t hi, int mapped) {
 // Page table of a sparse pool (see above). Caller holds g_vp_mu
 static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
 static const uint8_t *vpte_mem(const struct vpool *v, const vpte *e, uint64_t o) { return !e || !e->phys ? NULL : e->shadow ? v->base + (o & ~0xFFFull) : e->phys; }
+static _Atomic uint64_t g_shadow_writes;
+uint64_t nvn_sparse_shadow_writes(void) { return atomic_load(&g_shadow_writes); }
 static void vshadow_written(struct vpool *v, uint64_t lo, uint64_t hi) {   // the shadow copy changed over [lo, hi): textures over it upload again (nvn_sparse_since)
     nvn_dirty_touch(); uint64_t st = nvn_dirty_now();
     for (uint64_t o = lo & ~0xFFFull; o < hi && o < v->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, o); if (e && e->shadow) e->wst = st; }
+    atomic_fetch_add(&g_shadow_writes, 1);
 }
 // For the address notes (nvn_mtl.m dm_gfx_addr_note, DM_CTL "addr", the crash dump): the sparse pool an address is in, whether its page is mapped, and the mapped run holding it.
 // Takes g_vp_mu only if it is free (the crash dump may run with it held)
@@ -3550,11 +3553,26 @@ static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
     g_vnote[gen % VNOTE_N].gen = gen; g_vnote[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + voff; g_vnote[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + voff + size;
     if (v->log) { v->log[atomic_load_explicit(&v->nlog, memory_order_relaxed) % VLOG_N] = (struct vlog_ent){voff, size}; atomic_fetch_add_explicit(&v->nlog, 1, memory_order_release); }
+    uint64_t unchanged = 0;
     for (uint64_t o = 0; o < size; o += 0x1000) {
         vpte **l = &v->pt[(voff + o) >> 21];
         if (!*l && !phys) continue;   // never mapped: stays unmapped
         if (!*l && !(*l = calloc(VPT_LEAF, sizeof **l))) die("sparse pool page table allocation failed");
-        vpte *e = &(*l)[((voff + o) >> 12) & (VPT_LEAF - 1)]; *e = (vpte){phys ? phys + o : NULL, gen, phys ? 1u : e->live};
+        vpte *e = &(*l)[((voff + o) >> 12) & (VPT_LEAF - 1)];
+        const uint8_t *next = phys ? phys + o : NULL;
+        // Keep the content generation when the same physical page is mapped again.
+        // Writes to that page still invalidate textures through the dirty tracker.
+        // Shadow copies and live unmaps keep their normal generation and lifetime handling.
+        if (e->phys == next && !e->shadow && (next || !e->live)) {
+            unchanged++;
+            continue;
+        }
+        *e = (vpte){next, gen, next ? 1u : e->live};
+    }
+    if (unchanged && getenv("DM_NVN_REUPLOADS")) {
+        static unsigned reports;
+        if (reports++ < 32) LOG("[nvn] sparse remap retained content generation for %llu of %llu pages",
+                               (unsigned long long)unchanged, (unsigned long long)(size >> 12));
     }
 }
 // No page under a live buffer changes. A sparse run is a zero-copy buffer over the pages vm_remap put in its range, and the buffer keeps the pages it was made over, not
@@ -4511,6 +4529,25 @@ int nvn_sparse_pages(const void *pool, uint64_t a, uint64_t n, const uint8_t **o
     if (!v) { pthread_mutex_unlock(&g_vp_mu); return 0; }
     for (uint64_t i = 0, o = a - (uint64_t)(uintptr_t)v->base; i < n >> 12; i++, o += 0x1000) { const vpte *e = o < v->size ? vpt_get(v, o) : NULL; out[i] = vpte_mem(v, e, o); }
     pthread_mutex_unlock(&g_vp_mu); return 1;
+}
+// Snapshot physical identities and dirty state for sparse tile updates,
+// including pages whose GPU-readable representation is a shadow copy.
+int nvn_sparse_page_snapshot(const void *pool, uint64_t a, size_t count, uint64_t since, uint64_t since_gen,
+                             uintptr_t *physical, uint8_t *written, uint64_t *generation) {
+    pthread_mutex_lock(&g_vp_mu);
+    const struct vpool *v = vpool_at(pool, a);
+    if (v) {
+        *generation = atomic_load(&g_vp_gen);
+        uint64_t off = a - (uint64_t)(uintptr_t)v->base;
+        for (size_t i = 0; i < count; i++, off += 4096) {
+            const vpte *e = off < v->size ? vpt_get(v, off) : NULL;
+            physical[i] = e ? (uintptr_t)e->phys : 0;
+            written[i] = physical[i] && (e->gen > since_gen
+                       || (e->shadow ? e->wst > since : run_written(e->phys, 4096, since)));
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return v != NULL;
 }
 static int run_protect_tile(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect_sparse(p, n); return 0; }
 void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect_tile, 0); }

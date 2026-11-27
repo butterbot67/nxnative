@@ -269,6 +269,8 @@ static void rec_exec(const rec_t *r) {
         uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
         rx_mark_locked(); pthread_mutex_unlock(&g_res_commit_mu);
         q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
+        if (a[3]) MLOG("sparse 3D upload submit frame=%llu ser=%llu api_ms=%.3f",
+                       (unsigned long long)a[4], (unsigned long long)a[3], elapsed / 1e6);
         break; }
     case RO_SIGNAL:
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = rec_id(a[0]); g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = NULL; g_rx_after = 1; break; }   // its command buffer is not committed yet
@@ -555,16 +557,19 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW /
     q4_commit_slow(elapsed, "rec_commit (main command buffer)");
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
-static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
+static void rec_commit_upload(id cb, MTL4CommitOptions *o, uint64_t serial, uint64_t frame) {
     if (rec_on() && g_rb_started) {
         rec_t *r = rec_put(RO_COMMIT_REAL, 2);
         r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (upload batch)";
+        r->a[3] = serial; r->a[4] = frame;
         return;
     }
     id<MTL4CommandBuffer> buffers[] = {cb};
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
     rx_mark();
     q4_commit_slow(elapsed, "rec_commit_upload (upload batch)");
+    if (serial) MLOG("sparse 3D upload submit frame=%llu ser=%llu api_ms=%.3f",
+                     (unsigned long long)frame, (unsigned long long)serial, elapsed / 1e6);
 }
 // A queue operation (a sparse texture's mapping update, nvn_mtl.m sparse_*): on the encoding thread in its place among the recorded commits, so it reaches the queue before the upload batch
 // committed after it and after the command buffers committed before it
